@@ -1,0 +1,53 @@
+name: iOS IPA (unsigned)
+
+# 只做一件事：在 macOS runner 上打一个未签名 IPA，作为 artifact 下载。
+# 不发布 release、不需要任何签名密钥，所以任何 fork 都能直接跑。
+#
+# 用法：仓库 → Actions → 左侧 "iOS IPA (unsigned)" → Run workflow。
+# 跑完在运行页底部下载 artifact "Heartbeat-iOS-ipa"。
+#
+# 如果 macos-26 不可用，把下面的 runs-on 换成可用的 macOS 镜像
+# （项目需要 iOS 26 SDK，即 Xcode 26+）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（写进 CFBundleShortVersionString，必须是点分数字，如 1.1.2）"
+        required: false
+        default: "1.1.2"
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # 构建号取提交数
+
+      - name: Show Xcode and iOS SDK
+        run: |
+          xcodebuild -version
+          echo "iOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+
+      - name: Build unsigned IPA
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          BUILD_NUMBER="$(git rev-list --count HEAD)"
+          VERSION="${VERSION:-0.0.0}" \
+          BUILD_NUMBER="$BUILD_NUMBER" \
+          OUT_DIR=dist \
+          bash Scripts/build-ipa.sh
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Heartbeat-iOS-ipa
+          path: dist/*.ipa
+          if-no-files-found: error
+          retention-days: 14
