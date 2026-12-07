@@ -55,7 +55,7 @@ fi
 # CarPlay 是受限 entitlement，默认关掉；配置脚本是幂等的。
 bash Scripts/configure-ios.sh >/dev/null
 
-echo "▸ $APP_NAME $VERSION ($BUILD_NUMBER)，$CONFIG，destination=generic/platform=iOS"
+echo "▸ ${APP_NAME} ${VERSION} (${BUILD_NUMBER}), config=${CONFIG}, destination=generic/platform=iOS"
 xcodebuild \
   -workspace "$WORKSPACE" \
   -scheme "$SCHEME" \
