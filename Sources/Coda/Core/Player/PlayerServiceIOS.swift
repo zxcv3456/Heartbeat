@@ -322,6 +322,24 @@ final class PlayerService: ObservableObject {
     private var prefetchObservations: Set<AnyCancellable> = []
     private var prefetchUpdateScheduled = false
 
+    // MARK: - Next-track warmup (switch latency)
+
+    /// Resolves the next song's playback URL and probes its format while the
+    /// current song is still playing, so a track change does not sit in silence
+    /// through those round trips.
+    private let prewarm = NextTrackWarmup()
+    /// When the current track change started, for the switch-latency trace.
+    private var switchStartedAt: Date?
+
+    // MARK: - Dual-deck preload (instant switch)
+
+    /// A second deck that starts buffering the next song while this one plays.
+    /// At the switch it is promoted to `engine`; if it is not ready by then,
+    /// playback falls back to the normal cold load.
+    private var standbyDeck: AudioPlaybackDeck?
+    private var standbyTrackID: Int?
+    private var standbyLoad: Task<Void, Never>?
+
     private enum ResolvedURLLoadResult {
         case loaded
         case superseded
@@ -1560,6 +1578,7 @@ final class PlayerService: ObservableObject {
         // letting them fall back to the decorative animation for the moment it
         // takes to find out whether this source can be tapped.
         AudioSpectrum.shared.beginPreparing()
+        switchStartedAt = Date()
         resolveGeneration += 1
         let generation = resolveGeneration
         if advancingAfterFailure {
@@ -1598,9 +1617,19 @@ final class PlayerService: ObservableObject {
         // Resolve the real highest tier before choosing a local cache key. A
         // lower-tier prefetch must never silently override "always highest".
         var highestSource: SongURLData?
+        // The next song's format was already probed while the current one
+        // played; carrying it here skips the probe inside the deck.
+        var warmedFormat: AVAudioFormat?
         if settings.enableOfficialSource, settings.alwaysHighestAudioQuality, networkState.connected, track.platformSong?.source != .qishui {
-            highestSource = try? await NeteaseAPI.preferredSongURL(id: track.id,
-                quality: settings.preferredPlaybackQuality, alwaysHighest: true)
+            if let warmed = prewarm.take(trackID: track.id,
+                                         quality: settings.preferredPlaybackQuality,
+                                         alwaysHighest: true) {
+                highestSource = warmed.data
+                warmedFormat = warmed.format
+            } else {
+                highestSource = try? await NeteaseAPI.preferredSongURL(id: track.id,
+                    quality: settings.preferredPlaybackQuality, alwaysHighest: true)
+            }
             guard generation == resolveGeneration else { return }
         }
         let quality = highestSource?.resolvedAudioQuality?.rawValue ?? highestSource?.level ?? settings.preferredPlaybackQuality.rawValue
@@ -1669,6 +1698,13 @@ final class PlayerService: ObservableObject {
         do {
             if let highestSource {
                 data = highestSource
+            } else if settings.enableOfficialSource, networkState.connected, let warmed = prewarm.take(
+                trackID: track.id,
+                quality: SettingsManager.shared.preferredPlaybackQuality,
+                alwaysHighest: SettingsManager.shared.alwaysHighestAudioQuality
+            ) {
+                data = warmed.data
+                warmedFormat = warmed.format
             } else {
                 data = try await NeteaseAPI.preferredSongURL(id: track.id,
                     quality: SettingsManager.shared.preferredPlaybackQuality,
@@ -1734,7 +1770,8 @@ final class PlayerService: ObservableObject {
             isTrial = true
             ToastCenter.shared.show(String(localized: "VIP 歌曲，当前为试听片段"))
         }
-        _ = await loadResolvedURL(track, url: url, durationMS: data?.time, generation: generation, resumeAt: resumeAt)
+        _ = await loadResolvedURL(track, url: url, durationMS: data?.time, generation: generation,
+                                  resumeAt: resumeAt, preloadedFormat: warmedFormat)
     }
 
     private func resolveAndLoadUnblocked(
@@ -1790,7 +1827,7 @@ final class PlayerService: ObservableObject {
             releaseCurrentPlaybackResources()
             return
         }
-        if consecutiveFailures < 5 {
+        if consecutiveFailures < failureLimit {
             advancingAfterFailure = true
             if listenTogetherSessionActive {
                 // The room's song is unplayable on this device, so this local
@@ -1801,8 +1838,21 @@ final class PlayerService: ObservableObject {
             }
             advanceToNext(userInitiated: false)
         } else {
+            // 跳了整轮还是播不出来：停一次，说清楚原因，而不是让用户以为卡死了。
+            ToastCenter.shared.show(String(localized: "连续 \(consecutiveFailures) 首歌无法播放，已暂停"))
             isPlaying = false
+            isBuffering = false
         }
+    }
+
+    /// 连续失败到多少首才停。
+    ///
+    /// 原来固定 5 首：歌单里夹了几首 VIP/无版权/地区限制的歌，凑够 5 首就整段停掉，
+    /// 看起来就是"报错直接暂停"。主流音乐 App 的规则是"能跳就跳，整轮都放不出来才停"，
+    /// 所以这里按当前队列长度放宽；上限 30 是给"整张歌单全放不出来"兜底，避免真的
+    /// 无限往下跳、一路弹提示。
+    private var failureLimit: Int {
+        min(max(activeQueue.count, 5), 30)
     }
 
     private func loadResolvedURL(
@@ -1810,14 +1860,16 @@ final class PlayerService: ObservableObject {
         url: URL,
         durationMS: Int?,
         generation: Int,
-        resumeAt: TimeInterval = 0
+        resumeAt: TimeInterval = 0,
+        preloadedFormat: AVAudioFormat? = nil
     ) async -> ResolvedURLLoadResult {
         // Skip a CDN host that just failed to connect (see NeteaseCDNHost).
         let remote = url.isFileURL ? url : NeteaseCDNHost.preferred(for: url)
 
         return await installResolvedAsset(
             AVURLAsset(url: remote), for: track, generation: generation,
-            durationMS: durationMS, remoteURL: remote.isFileURL ? nil : remote, resumeAt: resumeAt
+            durationMS: durationMS, remoteURL: remote.isFileURL ? nil : remote,
+            resumeAt: resumeAt, preloadedFormat: preloadedFormat
         )
     }
 
@@ -1921,7 +1973,8 @@ final class PlayerService: ObservableObject {
         remoteURL: URL? = nil,
         cacheLease: UUID? = nil,
         offlineLease: OfflinePlaybackLease? = nil,
-        resumeAt: TimeInterval = 0
+        resumeAt: TimeInterval = 0,
+        preloadedFormat: AVAudioFormat? = nil
     ) async -> ResolvedURLLoadResult {
         guard generation == resolveGeneration else {
             if let cacheLease { releaseAudioCacheLease(cacheLease) }
@@ -1930,11 +1983,15 @@ final class PlayerService: ObservableObject {
         }
         clearEngine()
         releaseCurrentPlaybackResources()
+        // 预载好的下一首：直接接管，跳过开流与起播缓冲。
+        let adopting = adoptStandbyIfReady(track: track)
         audioCacheLease = cacheLease
         offlinePlaybackLease = offlineLease
         let installationID = engineInstallationID
         let sourceID = currentUnblockSourceID
-        if let remoteURL, SettingsManager.shared.enableAudioCache, !isTrial {
+        // 接管的这首歌数据是预载时就开始收的，缓存写入器从中间接上会写出残缺文件，
+        // 所以这一首不落缓存（下次播放再补），不能为了缓存牺牲可播性。
+        if let remoteURL, !adopting, SettingsManager.shared.enableAudioCache, !isTrial {
             let writer = await StreamingAudioCacheWriter.make(
                 url: remoteURL, track: track,
                 requestedQuality: SettingsManager.shared.alwaysHighestAudioQuality
@@ -1960,14 +2017,36 @@ final class PlayerService: ObservableObject {
         }
         let length = durationMS.map { TimeInterval($0) / 1000 } ?? duration
         let initialPosition = max(0, length > 0.1 ? min(resumeAt, length - 0.1) : resumeAt)
-        zzTrace("install start=\(initialPosition) resumeAt=\(resumeAt) file=\(asset.url.isFileURL) ext=\(asset.url.pathExtension)")
+        zzTrace("install start=\(initialPosition) resumeAt=\(resumeAt) file=\(asset.url.isFileURL) ext=\(asset.url.pathExtension) warmFormat=\(preloadedFormat != nil)")
         let extendedBuffer = !asset.url.isFileURL
             && ["lossless", "hires", "jyeffect", "sky", "jymaster"].contains(servedQuality ?? "")
-        let loaded = await engine.load(asset.url, identifier: track.id, startAt: initialPosition,
-                                       autoplay: isPlaying, bufferDuration: extendedBuffer ? 16 : 8)
+        let loaded: Bool
+        if adopting {
+            // 备用 deck 已经缓冲好了：把音量和均衡器接上，直接接着播。
+            engine.volume = volume
+            engine.setEqualizerConfiguration(SettingsManager.shared.equalizer.configuration)
+            engine.play()
+            if engine.state == .playing || engine.state == .paused {
+                loaded = true
+            } else {
+                // 接管没生效（极少见）：退回冷启动，别留一个不出声的 deck。
+                zzTrace("adopt failed state=\(String(describing: engine.state)) fallback=cold")
+                loaded = await engine.load(asset.url, identifier: track.id, startAt: initialPosition,
+                                           autoplay: isPlaying, bufferDuration: extendedBuffer ? 16 : 8,
+                                           format: preloadedFormat)
+            }
+        } else {
+            loaded = await engine.load(asset.url, identifier: track.id, startAt: initialPosition,
+                                       autoplay: isPlaying, bufferDuration: extendedBuffer ? 16 : 8,
+                                       format: preloadedFormat)
+        }
         guard generation == resolveGeneration, installationID == engineInstallationID else { return .superseded }
         if loaded {
             itemBecameReady(generation: generation)
+            if let startedAt = switchStartedAt {
+                zzTrace("switch done in \(Int(Date().timeIntervalSince(startedAt) * 1000))ms warmFormat=\(preloadedFormat != nil) adopt=\(adopting)")
+                switchStartedAt = nil
+            }
             if track.platformSong?.source == .qishui, asset.url.isFileURL,
                let option = AudioQualityOption.qishuiLocal(url: asset.url, level: servedQuality, duration: duration) {
                 servedQishuiQualityOption = option
@@ -2194,6 +2273,8 @@ final class PlayerService: ObservableObject {
     /// Everything the prefetch window depends on. `@Published` fires before
     /// the value lands, so the update itself waits for the next turn.
     private func observePrefetchInputs() {
+        // 预热一完成就接着预载第二个 deck；预热是异步的，这里只挂一次回调。
+        prewarm.onWarmed = { [weak self] in self?.updatePreload() }
         let player: [AnyPublisher<Void, Never>] = [
             $queue.map { _ in }.eraseToAnyPublisher(), $shuffledQueue.map { _ in }.eraseToAnyPublisher(),
             $shuffleEnabled.map { _ in }.eraseToAnyPublisher(), $playNextList.map { _ in }.eraseToAnyPublisher(),
@@ -2206,6 +2287,7 @@ final class PlayerService: ObservableObject {
             DownloadManager.shared.$network.map { _ in }.eraseToAnyPublisher(),
             DownloadManager.shared.$jobs.map { _ in }.eraseToAnyPublisher(),
             SettingsManager.shared.$enableAudioCache.map { _ in }.eraseToAnyPublisher(),
+            SettingsManager.shared.$dualDeckPreload.map { _ in }.eraseToAnyPublisher(),
             SettingsManager.shared.$audioQuality.map { _ in }.eraseToAnyPublisher(),
             SettingsManager.shared.$wifiAlwaysHighestAudioQuality.map { _ in }.eraseToAnyPublisher(),
             SettingsManager.shared.$cellularAlwaysHighestAudioQuality.map { _ in }.eraseToAnyPublisher(),
@@ -2227,6 +2309,10 @@ final class PlayerService: ObservableObject {
     }
 
     private func updatePrefetch() {
+        // 预热不受缓存开关和网络类型限制：它只花一次解析请求和一个字节的流量，
+        // 却能把切歌时最长的几段等待挪到后台。放在 guard 前面，先于预取判定执行。
+        updateWarmup()
+        updatePreload()
         guard isPlaying, !isBuffering, SettingsManager.shared.enableAudioCache,
               let current = currentTrack,
               QueuePrefetcher.permits(network: networkState, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
@@ -2275,6 +2361,108 @@ final class PlayerService: ObservableObject {
     private func cancelQishuiPrefetch() {
         qishuiPrefetch?.task.cancel()
         qishuiPrefetch = nil
+    }
+
+    /// 让下一首在后台把播放地址和音频格式准备好。
+    ///
+    /// 只对网易云官方源做：其他平台的解析要经过各自的接口，行为和兜底都不一样，
+    /// 提前跑一遍可能反而多花一次请求；自定义音源优先时同理，规则不在这里复制。
+    /// 失败、没有下一首、断网时什么都不做——切歌时照旧走原来的解析流程。
+    private func updateWarmup() {
+        let settings = SettingsManager.shared
+        guard settings.enableOfficialSource,
+              MusicProviderContext.shared.current == .netease,
+              networkState.connected,
+              isPlaying,
+              currentTrack?.platformSong?.source == .netease,
+              let next = nextCandidates().first?.track,
+              next.platformSong?.source == .netease,
+              next.id != currentTrack?.id
+        else { return }
+        prewarm.warm(next,
+                     quality: settings.preferredPlaybackQuality,
+                     alwaysHighest: settings.alwaysHighestAudioQuality)
+    }
+
+    /// 把下一首预载进备用 deck。
+    ///
+    /// 地址和格式已经由 `NextTrackWarmup` 备好，这里只做"开流 + 缓冲到能立刻起播"。
+    /// 切歌时如果它已经就绪就接管（见 `adoptStandbyIfReady`），没就绪就照旧冷启动，
+    /// 所以这个功能失败了只会退回原来的体验，不会让歌播不出来。
+    private func updatePreload() {
+        let settings = SettingsManager.shared
+        guard settings.dualDeckPreload, let current = currentTrack else {
+            cancelPreload()
+            return
+        }
+        // 当前这首正在从备用 deck 接管出来：别在这时候把它拆掉。
+        if standbyTrackID == current.id, standbyDeck != nil { return }
+
+        guard settings.enableOfficialSource,
+              networkState.connected, isPlaying, !isBuffering,
+              MusicProviderContext.shared.current == .netease,
+              let next = nextCandidates().first?.track,
+              next.id != current.id,
+              next.platformSong?.source == .netease,
+              let warmed = prewarm.peek(trackID: next.id,
+                                        quality: settings.preferredPlaybackQuality,
+                                        alwaysHighest: settings.alwaysHighestAudioQuality)
+        else {
+            cancelPreload()
+            return
+        }
+        if standbyTrackID == next.id, standbyDeck != nil { return }
+
+        cancelPreload()
+        let deck = AudioPlaybackDeck()
+        // 静音预载：否则它一开始出声就会和正在播的歌叠在一起。
+        deck.volume = 0
+        standbyDeck = deck
+        standbyTrackID = next.id
+        standbyLoad = Task { [weak self] in
+            let ready = await deck.load(warmed.url, identifier: next.id, startAt: 0,
+                                        autoplay: false, bufferDuration: 8, format: warmed.format)
+            guard let self else {
+                deck.clear()
+                return
+            }
+            guard ready, self.standbyDeck === deck else {
+                if self.standbyDeck === deck {
+                    self.cancelPreload()
+                } else {
+                    deck.clear()
+                }
+                return
+            }
+            zzTrace("preload ready id=\(next.id)")
+        }
+    }
+
+    private func cancelPreload() {
+        standbyLoad?.cancel()
+        standbyLoad = nil
+        standbyDeck?.clear()
+        standbyDeck = nil
+        standbyTrackID = nil
+    }
+
+    /// 接管预载好的备用 deck。成功时 `engine` 指向它，旧 deck 已经在
+    /// `clearEngine()` 里停掉并清了回调。
+    private func adoptStandbyIfReady(track: Track) -> Bool {
+        guard SettingsManager.shared.dualDeckPreload,
+              let standby = standbyDeck,
+              standbyTrackID == track.id,
+              standby.itemIdentifier == track.id,
+              standby.error == nil,
+              standby.hasCurrentItem,
+              standby.state == .paused || standby.state == .playing
+        else { return false }
+        standbyLoad?.cancel()
+        standbyLoad = nil
+        standbyDeck = nil
+        standbyTrackID = nil
+        engine = standby
+        return true
     }
 
     /// A downloaded copy of the track. Online it must match the chosen quality

@@ -108,8 +108,13 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         player?.rate = 1
     }
 
+    /// - Parameter format: an audio format already probed for this exact URL
+    ///   (see `NextTrackWarmup`). Passing it skips the `AVURLAsset` probe, which
+    ///   is one of the network round trips a cold track change waits on. Nil
+    ///   keeps the old behaviour and probes here.
     func load(_ source: URL, identifier: Int? = nil,
-              startAt: TimeInterval = 0, autoplay: Bool = false, bufferDuration: TimeInterval = 8) async -> Bool {
+              startAt: TimeInterval = 0, autoplay: Bool = false,
+              bufferDuration: TimeInterval = 8, format: AVAudioFormat? = nil) async -> Bool {
         clear()
         let id = UUID()
         itemID = id
@@ -119,15 +124,20 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         initialSeek = (target: max(startAt, 0), itemID: id)
         isSeeking = true
         transition(to: .loading)
-        let format = await AudioPlaybackFormat.load(from: source)
+        let resolvedFormat: AVAudioFormat?
+        if let format {
+            resolvedFormat = format
+        } else {
+            resolvedFormat = await AudioPlaybackFormat.load(from: source)
+        }
         guard itemID == id, !Task.isCancelled else { return false }
         let player = AudioPlayer(
             configuration: AudioPlayerConfiguration(
                 bufferSizeInSeconds: max(bufferDuration, 8),
                 secondsRequiredToStartPlaying: 0.3, gracePeriodAfterSeekInSeconds: 0.1),
-            outputFormat: format, httpDataSink: httpDataSink)
+            outputFormat: resolvedFormat, httpDataSink: httpDataSink)
         self.player = player
-        channelCount = format?.channelCount ?? 2
+        channelCount = resolvedFormat?.channelCount ?? 2
         player.volume = 0
         player.delegate = self
         // Pick up any curve change since the deck was built, then put the EQ

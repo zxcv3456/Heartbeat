@@ -218,6 +218,8 @@ final class SettingsManager: ObservableObject {
         static let enableAudioCache = "settings.enableAudioCache"
         static let audioCacheSizeMB = "settings.audioCacheSizeMB"
         static let audioCacheAutomatic = "settings.audioCacheAutomatic"
+        /// Whether the next song is preloaded into a second playback deck.
+        static let dualDeckPreload = "settings.dualDeckPreload"
     }
 
     @Published var audioQuality: AudioQuality {
@@ -347,6 +349,14 @@ final class SettingsManager: ObservableObject {
     /// retain completed remote playback for future requests.
     @Published var enableAudioCache: Bool {
         didSet { UserDefaults.standard.set(enableAudioCache, forKey: Keys.enableAudioCache) }
+    }
+
+    /// Preload the next song into a second playback deck while the current one
+    /// plays, so a track change starts from already buffered audio instead of
+    /// an empty deck. Costs one extra stream during playback; turning it off
+    /// restores the previous behaviour exactly.
+    @Published var dualDeckPreload: Bool {
+        didSet { UserDefaults.standard.set(dualDeckPreload, forKey: Keys.dualDeckPreload) }
     }
 
     /// Size the song cache from the device's free space instead of
@@ -552,6 +562,7 @@ final class SettingsManager: ObservableObject {
         allowMixWithOtherApps = defaults.object(forKey: Keys.allowMixWithOtherApps) as? Bool ?? false
         lyricsWordJumpEnabled = defaults.object(forKey: Keys.lyricsWordJump) as? Bool ?? true
         enableAudioCache = defaults.object(forKey: Keys.enableAudioCache) as? Bool ?? true
+        dualDeckPreload = defaults.object(forKey: Keys.dualDeckPreload) as? Bool ?? true
         // A size somebody chose stays chosen; the untouched default becomes automatic.
         audioCacheAutomatic = defaults.object(forKey: Keys.audioCacheAutomatic) as? Bool
             ?? (defaults.object(forKey: Keys.audioCacheSizeMB) as? Int).map { $0 == AudioCache.defaultMaximumSizeMB } ?? true

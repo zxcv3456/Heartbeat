@@ -66,6 +66,10 @@ struct PlaybackAudioSettingsView: View {
                 Text("开启后，打开其他应用的音频不会打断正在播放的歌曲。")
                     .font(Theme.Typography.caption)
                     .foregroundStyle(.secondary)
+                Toggle("预载下一首", isOn: $settings.dualDeckPreload)
+                Text("切歌前先把下一首开好流、缓冲好，切歌几乎没有空白。播放时会多占用一路音频连接；若切歌出现异常可关闭此项。")
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(.secondary)
             } header: {
                 Text("播放")
             } footer: {
